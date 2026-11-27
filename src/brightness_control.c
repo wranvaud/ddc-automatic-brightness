@@ -284,14 +284,32 @@ gboolean monitor_set_brightness(Monitor *monitor, int brightness)
         return TRUE;  /* Not an error, just unnecessary */
     }
 
-    /* Execute ddccontrol command to set brightness */
+    /* Execute ddccontrol command to set brightness.
+     * ddccontrol exits 0 even when the monitor doesn't answer, so success is
+     * judged by the "Control 0x10: +/cur/max" line it prints after reading the
+     * value back. Without that line the write didn't reach the monitor. */
     char command[256];
-    snprintf(command, sizeof(command), "ddccontrol -r 0x10 -w %d dev:%s >/dev/null 2>&1",
+    snprintf(command, sizeof(command), "ddccontrol -r 0x10 -w %d dev:%s 2>/dev/null",
              brightness, monitor->device_path);
 
-    int result = system(command);
+    gboolean confirmed = FALSE;
+    FILE *fp = popen(command, "r");
+    if (fp) {
+        char line[512];
+        while (fgets(line, sizeof(line), fp)) {
+            if (strstr(line, "Control 0x10: +/")) {
+                confirmed = TRUE;
+            }
+        }
+        int status = pclose(fp);
+        if (status != 0) {
+            confirmed = FALSE;
+        }
+    } else {
+        g_warning("Failed to execute ddccontrol command");
+    }
 
-    if (result != 0) {
+    if (!confirmed) {
         monitor->ddc_failure_count++;
         if (monitor->ddc_failure_count >= DDC_FAILURE_THRESHOLD) {
             monitor->ddc_backoff_until = time(NULL) + DDC_BACKOFF_SECONDS;
