@@ -8,12 +8,112 @@
 #include <string.h>
 #include <unistd.h>
 #include <sys/wait.h>
-#include <regex.h>
 #include <limits.h>
 #include <time.h>
 
 #define DDC_FAILURE_THRESHOLD 3   /* consecutive DDC failures before per-monitor backoff */
 #define DDC_BACKOFF_SECONDS   45  /* how long to pause DDC per monitor after threshold hit */
+
+/* DDC/CI commands.
+ *
+ * ddcutil is used when installed. ddccontrol re-reads the EDID and the monitor's
+ * whole capabilities string on every run, so each brightness step meant a long
+ * multi-part DDC/CI exchange. The Samsung U32J59x's DDC/CI firmware has stopped
+ * answering three times (2026-11-27, 12-02, 12-07) until power-cycled; ddcutil
+ * sends only the get/set (plus one read-back to verify) and keeps the DDC/CI
+ * timing rules. ddccontrol stays as the fallback. */
+static gboolean have_ddcutil(void)
+{
+    static int cached = -1;
+    if (cached < 0) {
+        char *path = g_find_program_in_path("ddcutil");
+        cached = path ? 1 : 0;
+        g_free(path);
+        g_message("DDC commands use %s", cached ? "ddcutil" : "ddccontrol");
+    }
+    return cached == 1;
+}
+
+/* "/dev/i2c-13" -> 13, or -1 */
+static int i2c_bus_number(const char *device_path)
+{
+    const char *dash = device_path ? strrchr(device_path, '-') : NULL;
+    if (!dash || !dash[1]) return -1;
+    char *end = NULL;
+    long n = strtol(dash + 1, &end, 10);
+    return (end && *end == '\0' && n >= 0) ? (int)n : -1;
+}
+
+/* Read VCP 0x10. Returns 0-100, or -1 if the monitor didn't answer. */
+static int ddc_read_brightness(const char *device_path)
+{
+    char command[256];
+    int bus = i2c_bus_number(device_path);
+    gboolean use_ddcutil = have_ddcutil() && bus >= 0;
+
+    if (use_ddcutil) {
+        snprintf(command, sizeof(command), "ddcutil --bus %d --brief getvcp 10 2>/dev/null", bus);
+    } else {
+        snprintf(command, sizeof(command), "ddccontrol -r 0x10 dev:%s 2>/dev/null", device_path);
+    }
+
+    FILE *fp = popen(command, "r");
+    if (!fp) {
+        g_warning("Failed to run: %s", command);
+        return -1;
+    }
+
+    char line[512];
+    int brightness = -1;
+    while (fgets(line, sizeof(line), fp)) {
+        int cur, max;
+        if (use_ddcutil) {
+            /* "VCP 10 C 46 100" */
+            if (sscanf(line, "VCP 10 C %d %d", &cur, &max) == 2) brightness = cur;
+        } else {
+            /* "Control 0x10: +/46/100 [...]" */
+            const char *c = strstr(line, "Control 0x10: +/");
+            if (c && sscanf(c, "Control 0x10: +/%d/%d", &cur, &max) == 2) brightness = cur;
+        }
+    }
+    int status = pclose(fp);
+    if (use_ddcutil && status != 0) brightness = -1;
+    return brightness;
+}
+
+/* Set VCP 0x10. Returns TRUE only if the monitor confirmed the value. */
+static gboolean ddc_write_brightness(const char *device_path, int brightness)
+{
+    char command[256];
+    int bus = i2c_bus_number(device_path);
+    gboolean use_ddcutil = have_ddcutil() && bus >= 0;
+
+    if (use_ddcutil) {
+        /* --verify reads the value back; ddcutil exits non-zero if it doesn't match */
+        snprintf(command, sizeof(command), "ddcutil --bus %d --verify setvcp 10 %d >/dev/null 2>&1",
+                 bus, brightness);
+        int status = system(command);
+        return status == 0;
+    }
+
+    /* ddccontrol exits 0 even when the monitor doesn't answer, so success is
+     * judged by the "Control 0x10: +/cur/max" line it prints after reading the
+     * value back. */
+    snprintf(command, sizeof(command), "ddccontrol -r 0x10 -w %d dev:%s 2>/dev/null",
+             brightness, device_path);
+    gboolean confirmed = FALSE;
+    FILE *fp = popen(command, "r");
+    if (fp) {
+        char line[512];
+        while (fgets(line, sizeof(line), fp)) {
+            if (strstr(line, "Control 0x10: +/")) confirmed = TRUE;
+        }
+        if (pclose(fp) != 0) confirmed = FALSE;
+    } else {
+        g_warning("Failed to execute ddccontrol command");
+    }
+    return confirmed;
+}
 
 /* Check DRM connector link state without touching the AUX bus.
  * Returns TRUE (assume connected) if connector path is unknown or unreadable. */
@@ -187,48 +287,7 @@ int monitor_get_brightness(Monitor *monitor)
         return -1;
     }
 
-    /* Execute ddccontrol command to read brightness */
-    char command[256];
-    snprintf(command, sizeof(command), "ddccontrol -r 0x10 dev:%s 2>/dev/null",
-             monitor->device_path);
-    
-    FILE *fp = popen(command, "r");
-    if (!fp) {
-        g_warning("Failed to execute ddccontrol command");
-        return -1;
-    }
-    
-    char line[512];
-    int brightness = -1;
-
-    /* Compile regex once before the loop for better performance */
-    regex_t regex;
-    regmatch_t matches[3];
-    int regex_compiled = (regcomp(&regex, "Control 0x10: \\+/([0-9]+)/([0-9]+)", REG_EXTENDED) == 0);
-
-    if (!regex_compiled) {
-        g_warning("Failed to compile regex for brightness parsing");
-        pclose(fp);
-        return -1;
-    }
-
-    while (fgets(line, sizeof(line), fp)) {
-        /* Parse output: "Control 0x10: +/current/max [...]" */
-        if (regexec(&regex, line, 3, matches, 0) == 0) {
-            /* Extract current value */
-            char current_str[16];
-            int len = matches[1].rm_eo - matches[1].rm_so;
-            if (len < sizeof(current_str)) {
-                strncpy(current_str, line + matches[1].rm_so, len);
-                current_str[len] = '\0';
-                brightness = atoi(current_str);
-                break;  /* Found match, exit loop */
-            }
-        }
-    }
-
-    regfree(&regex);
-    pclose(fp);
+    int brightness = ddc_read_brightness(monitor->device_path);
     
     if (brightness < 0) {
         monitor->ddc_failure_count++;
@@ -284,30 +343,7 @@ gboolean monitor_set_brightness(Monitor *monitor, int brightness)
         return TRUE;  /* Not an error, just unnecessary */
     }
 
-    /* Execute ddccontrol command to set brightness.
-     * ddccontrol exits 0 even when the monitor doesn't answer, so success is
-     * judged by the "Control 0x10: +/cur/max" line it prints after reading the
-     * value back. Without that line the write didn't reach the monitor. */
-    char command[256];
-    snprintf(command, sizeof(command), "ddccontrol -r 0x10 -w %d dev:%s 2>/dev/null",
-             brightness, monitor->device_path);
-
-    gboolean confirmed = FALSE;
-    FILE *fp = popen(command, "r");
-    if (fp) {
-        char line[512];
-        while (fgets(line, sizeof(line), fp)) {
-            if (strstr(line, "Control 0x10: +/")) {
-                confirmed = TRUE;
-            }
-        }
-        int status = pclose(fp);
-        if (status != 0) {
-            confirmed = FALSE;
-        }
-    } else {
-        g_warning("Failed to execute ddccontrol command");
-    }
+    gboolean confirmed = ddc_write_brightness(monitor->device_path, brightness);
 
     if (!confirmed) {
         monitor->ddc_failure_count++;

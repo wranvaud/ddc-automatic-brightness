@@ -62,7 +62,12 @@
 
 /* Timer and delay constants */
 #define AUTO_BRIGHTNESS_INTERVAL_SECONDS 5
-#define BRIGHTNESS_TRANSITION_INTERVAL_MS 200
+/* Each DDC write is a ddccontrol run plus a read-back. Some monitors' DDC/CI
+ * firmware (seen on the Samsung U32J59x) stops answering until power-cycled,
+ * so keep the traffic low: at most one write per 1.5 s, in steps of up to 5%. */
+#define BRIGHTNESS_TRANSITION_INTERVAL_MS 1500
+#define BRIGHTNESS_TRANSITION_MAX_STEP 5
+#define SLIDER_WRITE_DELAY_MS 400        /* Write only the slider's last value once dragging pauses */
 #define MONITOR_RETRY_INITIAL_SECONDS 30
 #define MONITOR_REFRESH_RATE_LIMIT_SECONDS 1
 #define UDEV_DEBOUNCE_ADD_SECONDS 5      /* Longer delay for device addition to allow DDC/CI to stabilize */
@@ -113,6 +118,8 @@ typedef struct {
     int monitor_retry_attempt;
     gboolean monitors_found;
 
+    /* Pending slider write (debounced so a drag doesn't send one write per pixel) */
+    guint slider_write_timer;
     /* DDC error cooldown: timestamp until which all DDC commands are paused */
     time_t ddc_cooldown_until;
 
@@ -621,16 +628,32 @@ static void on_monitor_changed(GtkComboBox *combo, gpointer data)
 }
 
 /* Brightness slider changed */
+static gboolean slider_write_timer_callback(gpointer data)
+{
+    (void)data;
+    app_data.slider_write_timer = 0;
+    if (app_data.current_monitor) {
+        int brightness = (int)gtk_range_get_value(GTK_RANGE(app_data.brightness_scale));
+        monitor_set_brightness_with_retry(app_data.current_monitor, brightness, auto_refresh_monitors_on_failure);
+        update_brightness_display();
+    }
+    return G_SOURCE_REMOVE;
+}
+
 static void on_brightness_changed(GtkRange *range, gpointer data)
 {
+    (void)range;
     if (app_data.updating_from_auto) {
         return;
     }
 
     if (app_data.current_monitor) {
-        int brightness = (int)gtk_range_get_value(range);
-        monitor_set_brightness_with_retry(app_data.current_monitor, brightness, auto_refresh_monitors_on_failure);
-        update_brightness_display();
+        /* Debounce: a drag fires this for every value; write only the last one */
+        if (app_data.slider_write_timer > 0) {
+            g_source_remove(app_data.slider_write_timer);
+        }
+        app_data.slider_write_timer = g_timeout_add(SLIDER_WRITE_DELAY_MS, slider_write_timer_callback, NULL);
+        monitor_set_target_brightness(app_data.current_monitor, -1);
 
         /* Disable auto brightness when user manually adjusts */
         if (!gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(app_data.auto_brightness_disabled_radio))) {
@@ -902,25 +925,25 @@ static gboolean brightness_transition_timer_callback(gpointer data)
             }
 
             /* Skip monitors currently backing off after repeated DDC failures —
-             * stepping into an already-failing channel every 200ms is what turns
+             * stepping into an already-failing channel on every tick is what turns
              * a transient DDC/AUX glitch into a sustained storm that can collapse
              * the physical DP link. */
             if (monitor_is_ddc_backoff_active(monitor)) {
                 continue;
             }
 
-            /* Move one step toward target */
+            /* Move one step (up to BRIGHTNESS_TRANSITION_MAX_STEP) toward target */
             int next_brightness;
             if (current < 0) {
                 /* Unknown current brightness, jump directly to target */
                 next_brightness = target;
             } else if (current < target) {
-                /* Increase by 1% */
-                next_brightness = current + 1;
+                next_brightness = MIN(current + BRIGHTNESS_TRANSITION_MAX_STEP, target);
             } else {
-                /* Decrease by 1% */
-                next_brightness = current - 1;
+                next_brightness = MAX(current - BRIGHTNESS_TRANSITION_MAX_STEP, target);
             }
+            g_message("Transition step on %s: %d%% -> %d%% (target %d%%)",
+                      monitor_get_device_path(monitor), current, next_brightness, target);
 
             /* Set the brightness */
             monitor_set_brightness_with_retry(monitor, next_brightness, auto_refresh_monitors_on_failure);
@@ -1817,6 +1840,31 @@ static gboolean recheck_monitors_immediately(gpointer data)
  * we enter a cooldown period and let udev events or the cooldown timer trigger
  * re-detection once the DP link has had time to recover.
  */
+static gboolean clear_monitors_after_failure_idle(gpointer data)
+{
+    (void)data;
+    /* Clear monitor state without running ddccontrol -p */
+    if (app_data.monitors) {
+        monitor_list_free(app_data.monitors);
+        app_data.monitors = NULL;
+    }
+    app_data.current_monitor = NULL;
+    app_data.monitors_found = FALSE;
+
+    GtkTreeModel *model = gtk_combo_box_get_model(GTK_COMBO_BOX(app_data.monitor_combo));
+    if (model) {
+        gtk_list_store_clear(GTK_LIST_STORE(model));
+    }
+
+    gtk_range_set_value(GTK_RANGE(app_data.brightness_scale), 50);
+    update_brightness_display();
+
+#if HAVE_APPINDICATOR
+    update_tray_icon_label();
+#endif
+    return G_SOURCE_REMOVE;
+}
+
 static gboolean auto_refresh_monitors_on_failure(void)
 {
     /* Rate limiting: prevent entering cooldown more than once per second */
@@ -1839,25 +1887,11 @@ static gboolean auto_refresh_monitors_on_failure(void)
     g_message("DDC communication failed — entering %ds cooldown to protect DP link",
               DDC_COOLDOWN_SECONDS);
 
-    /* Clear monitor state without running ddccontrol -p */
-    if (app_data.monitors) {
-        monitor_list_free(app_data.monitors);
-        app_data.monitors = NULL;
-    }
-    app_data.current_monitor = NULL;
-    app_data.monitors_found = FALSE;
-
-    GtkTreeModel *model = gtk_combo_box_get_model(GTK_COMBO_BOX(app_data.monitor_combo));
-    if (model) {
-        gtk_list_store_clear(GTK_LIST_STORE(model));
-    }
-
-    gtk_range_set_value(GTK_RANGE(app_data.brightness_scale), 50);
-    update_brightness_display();
-
-#if HAVE_APPINDICATOR
-    update_tray_icon_label();
-#endif
+    /* Clear monitor state on the next main-loop pass, not here: this runs from
+     * inside a brightness write, and the caller (e.g. the transition loop) still
+     * holds the Monitor pointer. Freeing the list here was a use-after-free
+     * (g_atomic_ref_count assertions on 2026-12-07). */
+    g_idle_add(clear_monitors_after_failure_idle, NULL);
 
     /* Schedule re-detection after cooldown; udev events may also trigger it sooner */
     if (app_data.recheck_timer_id > 0) {
@@ -2832,7 +2866,7 @@ static gboolean on_laptop_backlight_change(GIOChannel *channel, GIOCondition con
                 /* Use gradual transition instead of direct DDC command.
                  * When laptop brightness oscillates rapidly during idle/dim events,
                  * direct DDC calls per inotify event can overwhelm the DDC/AUX channel.
-                 * The transition timer applies at most one DDC command per 200ms and
+                 * The transition timer applies at most one DDC command per tick and
                  * naturally tracks the latest target if it changes mid-transition. */
                 monitor_set_target_brightness(monitor, target_brightness);
 
