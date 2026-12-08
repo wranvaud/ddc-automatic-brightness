@@ -22,6 +22,12 @@
  * answering three times (2026-11-27, 12-02, 12-07) until power-cycled; ddcutil
  * sends only the get/set (plus one read-back to verify) and keeps the DDC/CI
  * timing rules. ddccontrol stays as the fallback. */
+/* --skip-ddc-checks and --mccs skip the VCP-version probe ddcutil otherwise sends
+ * on every run; --noverify drops the read-back (a hung monitor still fails the
+ * write itself, exit 1, checked 2026-12-07); fixed, doubled sleeps give the
+ * monitor more time between DDC/CI messages. Each set is then one message. */
+#define DDCUTIL_OPTS "--skip-ddc-checks --mccs 2.2 --disable-dynamic-sleep --sleep-multiplier 2"
+
 static gboolean have_ddcutil(void)
 {
     static int cached = -1;
@@ -52,7 +58,7 @@ static int ddc_read_brightness(const char *device_path)
     gboolean use_ddcutil = have_ddcutil() && bus >= 0;
 
     if (use_ddcutil) {
-        snprintf(command, sizeof(command), "ddcutil --bus %d --brief getvcp 10 2>/dev/null", bus);
+        snprintf(command, sizeof(command), "ddcutil --bus %d " DDCUTIL_OPTS " --brief getvcp 10 2>/dev/null", bus);
     } else {
         snprintf(command, sizeof(command), "ddccontrol -r 0x10 dev:%s 2>/dev/null", device_path);
     }
@@ -89,8 +95,7 @@ static gboolean ddc_write_brightness(const char *device_path, int brightness)
     gboolean use_ddcutil = have_ddcutil() && bus >= 0;
 
     if (use_ddcutil) {
-        /* --verify reads the value back; ddcutil exits non-zero if it doesn't match */
-        snprintf(command, sizeof(command), "ddcutil --bus %d --verify setvcp 10 %d >/dev/null 2>&1",
+        snprintf(command, sizeof(command), "ddcutil --bus %d " DDCUTIL_OPTS " --noverify setvcp 10 %d >/dev/null 2>&1",
                  bus, brightness);
         int status = system(command);
         return status == 0;

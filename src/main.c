@@ -62,11 +62,16 @@
 
 /* Timer and delay constants */
 #define AUTO_BRIGHTNESS_INTERVAL_SECONDS 5
-/* Each DDC write is a ddccontrol run plus a read-back. Some monitors' DDC/CI
- * firmware (seen on the Samsung U32J59x) stops answering until power-cycled,
- * so keep the traffic low: at most one write per 1.5 s, in steps of up to 5%. */
-#define BRIGHTNESS_TRANSITION_INTERVAL_MS 1500
-#define BRIGHTNESS_TRANSITION_MAX_STEP 5
+/* The Samsung U32J59x's DDC/CI firmware stops answering until power-cycled
+ * (2026-11-27, 12-02, 12-07 twice). On 2026-12-07 it hung after 31 automatic
+ * writes in 26 min, mostly 1-2% light-sensor wobbles sent 1-1.5 s apart. So
+ * automatic changes now jump straight to the target in one write, skip changes
+ * smaller than the deadband, and leave at least MIN_AUTO_WRITE_INTERVAL between
+ * writes. Manual changes (slider, tray) are written directly and not affected. */
+#define BRIGHTNESS_TRANSITION_INTERVAL_MS 1000
+#define BRIGHTNESS_TRANSITION_MAX_STEP 100
+#define AUTO_BRIGHTNESS_DEADBAND 3            /* % */
+#define MIN_AUTO_WRITE_INTERVAL_SECONDS 15
 #define SLIDER_WRITE_DELAY_MS 400        /* Write only the slider's last value once dragging pauses */
 #define MONITOR_RETRY_INITIAL_SECONDS 30
 #define MONITOR_REFRESH_RATE_LIMIT_SECONDS 1
@@ -931,6 +936,21 @@ static gboolean brightness_transition_timer_callback(gpointer data)
             if (monitor_is_ddc_backoff_active(monitor)) {
                 continue;
             }
+
+            /* Ignore small automatic changes (light sensor noise) */
+            if (current >= 0 && abs(target - current) < AUTO_BRIGHTNESS_DEADBAND) {
+                monitor_set_target_brightness(monitor, -1);
+                continue;
+            }
+
+            /* Rate limit automatic writes; the latest target is written when due */
+            static gint64 last_auto_write_us = 0;
+            gint64 now_us = g_get_monotonic_time();
+            if (last_auto_write_us > 0 &&
+                now_us - last_auto_write_us < (gint64)MIN_AUTO_WRITE_INTERVAL_SECONDS * G_USEC_PER_SEC) {
+                continue;
+            }
+            last_auto_write_us = now_us;
 
             /* Move one step (up to BRIGHTNESS_TRANSITION_MAX_STEP) toward target */
             int next_brightness;
